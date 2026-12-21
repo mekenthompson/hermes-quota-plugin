@@ -210,6 +210,45 @@ class GrokOAuthTests(unittest.TestCase):
         self.assertEqual(result.windows[0].label, "Weekly pool")
         self.assertEqual(result.windows[0].reset_at, "2026-11-29T22:19:12.154+00:00")
 
+    def test_malformed_percent_in_fresh_period_stays_unavailable(self):
+        # Only an absent key means zero. A present but invalid value must not
+        # be rewritten to 0%, even with a valid period and no product usage.
+        for bad in ("abc", None, "NaN", "-", float("nan"), {"val": 3}, []):
+            with self.subTest(value=bad):
+                payload = {"config": {
+                    "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
+                                      "end": "2026-11-29T22:19:12.154+00:00"},
+                    "creditUsagePercent": bad,
+                }}
+                with mock.patch.object(grok, "urlopen_no_redirect",
+                                       lambda *_a, _p=payload, **_k: _Response(_p)):
+                    result = grok._oauth_account(_TOKEN, 1)
+                self.assertEqual(result.windows, [])
+                self.assertEqual(result.unavailable_reason, "subscription-usage-unavailable")
+
+    def test_omitted_zero_percent_is_not_replaced_by_on_demand(self):
+        # Fresh period, percent omitted, no productUsage, on-demand spend set:
+        # the subscription pool reads 0% and on-demand stays a detail.
+        payload = {"config": {
+            "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
+                              "end": "2026-11-29T22:19:12.154+00:00"},
+            "onDemandCap": {"val": 100},
+            "onDemandUsed": {"val": 80},
+        }}
+
+        def opener(request, timeout):
+            del timeout
+            if request.full_url.endswith("/v1/settings"):
+                return _Response({"subscription_tier_display": "SuperGrok"})
+            return _Response(payload)
+
+        with mock.patch.object(grok, "urlopen_no_redirect", opener):
+            result = grok._oauth_account(_TOKEN, 1)
+
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual([window.used_percent for window in result.windows], [0.0])
+        self.assertIn("Pay-as-you-go: on (cap 100 raw units, used 80 raw units)", result.details)
+
     def test_omitted_percent_with_product_usage_stays_unavailable(self):
         payload = {"config": {
             "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
